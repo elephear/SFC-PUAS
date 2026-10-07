@@ -1,0 +1,14 @@
+# 论文文件（不上传）
+论文.docx
+论文.md
+面向边缘计算场景的 SFC智能编排与主动式调度机制.docx
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 临时脚本
+build_docx.py
+inspect_ref.py
+remote_exec.py
