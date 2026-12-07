@@ -32,8 +32,15 @@ sfc_experiment/
 ├── run_predictors.py  # 预测器对比实验
 ├── plot.py            # 图表生成
 ├── topo_sfc.py        # Mininet 真实测试床拓扑
+├── bench/             # 真实 Linux 网络命名空间微基准（netns/veth/tc netem）
 ├── data/              # 实验数据（CSV/JSON）
 └── figs/              # 论文图表
+
+sfc_ns3_poc/
+├── sfc-poc.cc         # ns-3 侧：13 节点全互联拓扑，UDP 按 SFC 路径逐跳转发
+├── sfc_ns3_poc.py     # Python 侧：复用 sim.Env 生成轨迹，驱动 ns-3 重放对比
+├── poc_compare.csv    # 对比结果（Python 公式 vs ns-3 两种服务时延口径）
+└── RESULT.md          # 可行性验证结论与决策点
 ```
 
 ## 运行
@@ -66,4 +73,8 @@ python sfc_experiment/plot.py
 sudo python3 topo_sfc.py --test
 ```
 
-详见 [`实验方案与步骤.md`](实验方案与步骤.md)。
+真实 Linux 网络命名空间微基准（标定服务速率与基础处理时间）见 [`sfc_experiment/bench/netns_bench.sh`](sfc_experiment/bench/netns_bench.sh)。
+
+## ns-3 可行性验证
+
+[`sfc_ns3_poc/`](sfc_ns3_poc/) 提供 ns-3 可行性验证：用现有 Python 仿真器跑同一轨迹，再由 ns-3 重放并回收逐请求时延，对比两种服务时延口径（标定公式 vs 物理 M/M/n 排队）。详细结论与决策点见 [`sfc_ns3_poc/RESULT.md`](sfc_ns3_poc/RESULT.md)。

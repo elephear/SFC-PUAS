@@ -10,6 +10,9 @@
 """
 
 import argparse
+import csv
+import os
+import re
 import time
 
 from mininet.cli import CLI
@@ -48,32 +51,110 @@ class SFCTopo(Topo):
         self.addLink(edges[0], edges[-1], bw=EDGE_BW, delay=EDGE_DELAY)
 
 
-def run_test(net):
-    """连通性 + SFC 多跳路径时延测试。"""
+_RTT = re.compile(r'=\s*([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+)')
+
+
+def _parse_rtt(result):
+    """从 ping 输出中解析 (min, avg, max, mdev)；失败返回 None。"""
+    for line in result.splitlines():
+        if 'rtt' in line or 'round-trip' in line:
+            m = _RTT.search(line)
+            if m:
+                return tuple(float(x) for x in m.groups())
+    return None
+
+
+def _write_csv(path, rows):
+    d = os.path.dirname(os.path.abspath(path))
+    if d and not os.path.isdir(d):
+        os.makedirs(d)
+    with open(path, 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['src', 'dst', 'count', 'rtt_min_ms', 'rtt_avg_ms',
+                    'rtt_max_ms', 'rtt_mdev_ms', 'link_delay_oneway_ms',
+                    'timestamp', 'raw'])
+        w.writerows(rows)
+    print('[report] 已写出 %s（%d 行）' % (path, len(rows)))
+
+
+def run_test(net, count=5, report=None):
+    """连通性 + SFC 多跳路径时延测试；report 非空时把结果写入 CSV。"""
     print("\n=== pingAll 连通性测试 ===")
     net.pingAll()
 
     print("\n=== SFC 路径时延测试（跨 3 个边缘节点，模拟 3 跳 VNF 链） ===")
     h1 = net.get("h1_1")
     targets = ["h2_1", "h5_1", "h9_1"]
+    rows = []
     for t in targets:
         dst = net.get(t)
-        result = h1.cmd("ping -c 5 -q %s" % dst.IP())
-        # 提取 rtt 行
-        for line in result.splitlines():
-            if "rtt" in line or "round-trip" in line:
-                print("  h1_1 -> %s: %s" % (t, line.strip()))
-                break
+        result = h1.cmd("ping -c %d -q %s" % (count, dst.IP()))
+        rtt = _parse_rtt(result)
+        if rtt:
+            print("  h1_1 -> %s: min=%.2f avg=%.2f max=%.2f mdev=%.2f ms"
+                  % ((t,) + rtt))
+            rows.append(['h1_1', t, count, '%.3f' % rtt[0], '%.3f' % rtt[1],
+                         '%.3f' % rtt[2], '%.3f' % rtt[3], 5,
+                         time.strftime('%Y-%m-%d %H:%M:%S'),
+                         'rtt min/avg/max/mdev = %.3f/%.3f/%.3f/%.3f ms' % rtt])
+        else:
+            print("  h1_1 -> %s: 未解析到 rtt（目标不可达或超时）" % t)
+    if report:
+        _write_csv(report, rows)
+
+
+def run_pair_test(count=10, report=None, delay_ms=5):
+    """论文 5.3.5 节所用的最小场景：2 主机 + delay_ms 单向时延链路。
+
+    仅建立 h1--s1--h2（链路 delay=delay_ms，双向对称），从 h1 向 h2 发
+    count 次 ping，输出 RTT 统计；report 非空时写入 CSV，作为"实测"证据。
+    """
+    net = Mininet(link=TCLink, switch=OVSSwitch, autoSetMacs=True)
+    h1 = net.addHost('h1')
+    h2 = net.addHost('h2')
+    s1 = net.addSwitch('s1')
+    net.addLink(h1, s1, delay='%dms' % delay_ms, bw=100)
+    net.addLink(s1, h2, delay='%dms' % delay_ms, bw=100)
+    net.start()
+    try:
+        print("\n=== 2 主机 + %d ms 单向时延链路：ping %d 次 ===" % (delay_ms, count))
+        print("  链路配置（tc netem）:")
+        print(s1.cmd('tc qdisc show dev s1-eth1').strip())
+        print(s1.cmd('tc qdisc show dev s1-eth2').strip())
+        result = h1.cmd('ping -c %d -q %s' % (count, h2.IP()))
+        print(result.strip())
+        rtt = _parse_rtt(result)
+        if rtt:
+            print("  期望 RTT ≈ %.1f ms（%d ms 往返 + 协议栈开销）"
+                  % (2 * delay_ms, 2 * delay_ms))
+            print("  实测 RTT: min=%.2f avg=%.2f max=%.2f mdev=%.2f ms"
+                  % rtt)
+            if report:
+                _write_csv(report, [[
+                    'h1', 'h2', count, '%.3f' % rtt[0], '%.3f' % rtt[1],
+                    '%.3f' % rtt[2], '%.3f' % rtt[3], delay_ms,
+                    time.strftime('%Y-%m-%d %H:%M:%S'),
+                    'rtt min/avg/max/mdev = %.3f/%.3f/%.3f/%.3f ms' % rtt]])
+    finally:
+        net.stop()
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--test", action="store_true", help="自动测试后退出")
+    parser.add_argument("--pair", action="store_true",
+                        help="运行论文 5.3.5 节的 2 主机 + 5 ms 单向时延场景")
+    parser.add_argument("--count", type=int, default=10, help="ping 次数")
+    parser.add_argument("--report", default=None,
+                        help="把 RTT 统计写入 CSV（实测证据），如 data/mininet_rtt.csv")
     parser.add_argument("--controller", default="127.0.0.1",
                         help="远端控制器地址（ONOS/Ryu）")
     args = parser.parse_args()
 
     setLogLevel("info")
+    if args.pair:
+        run_pair_test(count=args.count, report=args.report)
+        return
     topo = SFCTopo()
     ctrl = RemoteController("c0", ip=args.controller, port=6653) \
         if args.controller != "127.0.0.1" else None
@@ -82,7 +163,7 @@ def main():
     net.start()
 
     if args.test:
-        run_test(net)
+        run_test(net, count=args.count, report=args.report)
         net.stop()
         return
 

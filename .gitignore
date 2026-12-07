@@ -5,8 +5,60 @@
 __pycache__/
 *.pyc
 *.pyo
+*.pyd
+*.egg-info/
+.eggs/
+build/
+dist/
 
-# 临时脚本
-build_docx.py
-inspect_ref.py
-remote_exec.py
+# 临时脚本（下划线前缀的调试/检查脚本）
+_*.py
+_*.txt
+_*.log
+
+# 临时文件
+~$*.docx
+~$*.doc
+*.tmp
+~WRL*.tmp
+
+# 运行日志
+*.log
+run_log*.txt
+run_*_log.txt
+
+# 论文构建产物（由 paper_*.py 生成）
+_t1.docx
+_t1.pdf
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# ===== 文档与个人资料（不上传）=====
+# 论文文档
+*.docx
+*.doc
+*.pdf
+
+# 实验环境说明（含明文密码/主机地址）
+实验环境.txt
+实验环境方案.md
+
+# 其他文档
+修改说明.md
+投稿留言.md
+sfc评审意见.txt
+版权转让协议.docx
+版权转让协议.pdf
+计算机科学论文模板.doc
+副教授个人简介（向雄）.docx
+
+# 参考文献
+thesis/

@@ -1,5 +1,0 @@
-主机地址：172.16.28.218
-用户名：sdn  
-密码：stu,123.
-操作系统：ubuntu
-软件包：mininet, java（多个版本）, docker(含Onos镜像), ryu, p4c, bmv2等

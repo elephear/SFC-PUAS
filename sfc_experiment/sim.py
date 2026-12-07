@@ -29,6 +29,7 @@ class Node:
         self.mem = mem
         self.is_cloud = is_cloud
         self.instances = defaultdict(int)   # vnf_type -> 实例数
+        self.warming = defaultdict(list)    # vnf_type -> 冷启动中各实例的剩余等待时隙数
 
     def used_cpu(self):
         return sum(n * C.VNF_TYPES[f][1] for f, n in self.instances.items())
@@ -101,6 +102,7 @@ class Env:
     def reset(self):
         for nd in self.nodes:
             nd.instances.clear()
+            nd.warming.clear()
         self.slot = 0
         self.last_lam = C.BASE_ARRIVAL
         self._reset_metrics()
@@ -112,6 +114,7 @@ class Env:
         self.sla_viol = 0
         self.delays = []
         self.util_history = []
+        self.energy_history = []
         self.scale_ops = 0
         self.migrate_ops = 0
         self.history = []           # (lam_norm, node_utils)
@@ -156,19 +159,25 @@ class Env:
             return None
         return self.queue.popleft()
 
+    # ----- 实例可用性（考虑冷启动） -----
+    def ready_count(self, i, f):
+        """节点 i 上类型 f 已就绪（可服务）的实例数。"""
+        nd = self.nodes[i]
+        return max(0, nd.instances[f] - len(nd.warming[f]))
+
     # ----- 候选（仅已有实例且有空闲容量） -----
     def candidate_mask(self, req, l):
         f = req.chain[l]
         mu_slot = C.VNF_TYPES[f][3] * C.SLOT_SEC
         mask = [0] * C.N_NODES
         for nd in self.nodes:
-            n = nd.instances[f]
+            n = self.ready_count(nd.idx, f)
             if n > 0 and self.slot_load[(nd.idx, f)] < n * mu_slot:
                 mask[nd.idx] = 1
         return mask
 
     def spare_capacity(self, i, f):
-        n = self.nodes[i].instances[f]
+        n = self.ready_count(i, f)
         return n * C.VNF_TYPES[f][3] * C.SLOT_SEC - self.slot_load[(i, f)]
 
     # ----- 路由执行（不创建实例） -----
@@ -181,7 +190,7 @@ class Env:
             self.slot_load[(i, f)] += 1.0
             est_delay += self.link_delay[prev_node, i]
             p0 = C.VNF_TYPES[f][4]
-            n = self.nodes[i].instances[f]
+            n = self.ready_count(i, f)
             mu_slot = C.VNF_TYPES[f][3] * C.SLOT_SEC
             rho = min(0.9, self.slot_load[(i, f)] / max(1e-9, n * mu_slot))
             est_delay += p0 * (1.0 + 0.5 * self.nodes[i].deploy_util()) / (1.0 - rho)
@@ -198,13 +207,18 @@ class Env:
         return 0.0
 
     # ----- 扩缩容（目标实例数 = ceil(估计到达率 * 频率 / μ)） -----
-    def scale_to_target(self, lam_est):
-        """lam_est: 估计到达率（req/slot）。按需求速率折算实例数。"""
+    def scale_to_target(self, lam_est, headroom=None):
+        """lam_est: 估计到达率（req/slot）。按需求速率折算实例数。
+
+        headroom 为该次扩缩容的余量（缺省取全局 C.HEADROOM），用于功率—时延
+        权衡实验中扫描扩容余量 η。
+        """
+        headroom = C.HEADROOM if headroom is None else headroom
         demand = max(0.0, lam_est) / C.SLOT_SEC     # req/s
         for f in range(C.K_VNF):
             mu = C.VNF_TYPES[f][3]
             if self.vnf_freq[f] > 0:
-                target = int(math.ceil(demand * self.vnf_freq[f] / mu * (1.0 + C.HEADROOM)))
+                target = int(math.ceil(demand * self.vnf_freq[f] / mu * (1.0 + headroom)))
             else:
                 target = 0
             cur = sum(nd.instances[f] for nd in self.nodes)
@@ -220,6 +234,8 @@ class Env:
                         if self.nodes[j].free_cpu() >= C.VNF_TYPES[f][1] and \
                            self.nodes[j].free_mem() >= C.VNF_TYPES[f][2]:
                             self.nodes[j].instances[f] += 1
+                            if C.STARTUP_SLOTS > 0:
+                                self.nodes[j].warming[f].append(C.STARTUP_SLOTS)
                             self.scale_ops += 1
                             placed = True
                             break
@@ -233,6 +249,8 @@ class Env:
                     for j in order:
                         if self.nodes[j].instances[f] > 0:
                             self.nodes[j].instances[f] -= 1
+                            if self.nodes[j].warming[f]:
+                                self.nodes[j].warming[f].pop()
                             self.scale_ops += 1
                             removed = True
                             break
@@ -280,9 +298,23 @@ class Env:
     def end_slot(self):
         self._finalize_delays()
         self._record_util()
+        self._record_energy()
         node_utils = [nd.deploy_util() for nd in self.nodes]
         self.history.append((self.lam / (C.BASE_ARRIVAL * C.PEAK_RATIO + 1e-9), node_utils))
         self.last_lam = self.lam
+        self._tick_warmup()
+
+    def _tick_warmup(self):
+        """时隙推进：冷启动实例的剩余等待时隙数递减，减到 0 即转为可用。"""
+        if C.STARTUP_SLOTS <= 0:
+            return
+        for nd in self.nodes:
+            for f in list(nd.warming):
+                left = [x - 1 for x in nd.warming[f] if x > 1]
+                if left:
+                    nd.warming[f] = left
+                else:
+                    del nd.warming[f]
 
     def _finalize_delays(self):
         rate = {}
@@ -297,7 +329,7 @@ class Env:
             dyn_util[i] = min(1.0, (nd.used_cpu() + proc_load) / max(1e-9, nd.cpu))
         proc_delay = {}
         for (i, f), r in rate.items():
-            n = self.nodes[i].instances[f]
+            n = self.ready_count(i, f)
             cap = n * C.VNF_TYPES[f][3]
             srv = C.VNF_TYPES[f][4] * (1.0 + 0.5 * dyn_util[i])
             u_load = min(0.85, r / max(1e-9, cap))
@@ -323,6 +355,16 @@ class Env:
         utils = [nd.deploy_util() for nd in self.nodes]
         self.util_history.append(float(np.mean(utils)))
 
+    def _record_energy(self):
+        """计算当前时隙系统总功率（W）：实例空闲功率 + 按请求率计的处理功率。"""
+        power = 0.0
+        for i, nd in enumerate(self.nodes):
+            for f, n in nd.instances.items():
+                power += n * C.VNF_IDLE_POWER[f]
+                r = self.slot_load.get((i, f), 0.0) / C.SLOT_SEC
+                power += r * C.VNF_PROC_POWER[f]
+        self.energy_history.append(power)
+
     # ----- 特征 -----
     def state_vec(self, req):
         cpu_u = [nd.deploy_util() for nd in self.nodes]
@@ -335,17 +377,63 @@ class Env:
                         [lam_norm, math.sin(hour / 24.0 * 2 * math.pi),
                          math.cos(hour / 24.0 * 2 * math.pi)], dtype=np.float32)
 
+    def node_features(self):
+        """节点级特征矩阵（供 GCN-DQN 图卷积使用）：(N_NODES, 5)。
+
+        特征依次为：CPU 利用率、内存利用率、归一化空闲 CPU、归一化空闲内存、
+        是否为云节点（0/1）。
+        """
+        feats = []
+        for nd in self.nodes:
+            feats.append([
+                nd.deploy_util(),
+                nd.mem_util(),
+                nd.free_cpu() / max(1e-9, nd.cpu),
+                nd.free_mem() / max(1e-9, nd.mem),
+                1.0 if nd.is_cloud else 0.0,
+            ])
+        return np.array(feats, dtype=np.float32)
+
+    def adjacency(self):
+        """基于链路延迟构造的归一化邻接矩阵（GCN 输入）：A_ij = exp(-d(i,j)/scale)。
+
+        对非对角元素用高斯核将物理距离映射为图权值，并按行归一化。
+        """
+        N = C.N_NODES
+        A = np.zeros((N, N), dtype=np.float32)
+        for i in range(N):
+            for j in range(N):
+                if i != j:
+                    A[i, j] = math.exp(-self.link_delay[i, j] / C.GCN_ADJ_SCALE)
+        deg = A.sum(axis=1, keepdims=True) + 1e-8
+        return (A / deg).astype(np.float32)
+
+    def global_vec(self, req):
+        """全局上下文特征（供 GCN-DQN 拼接）：SFC 类型 one-hot + 到达率 + 时间相位。"""
+        sfc_oh = [0.0] * C.K_SFC
+        sfc_oh[req.sfc_idx] = 1.0
+        hour = (((self.slot + C.T_OFFSET) * C.SLOT_SEC) / 3600.0) % 24.0
+        lam_norm = self.lam / (C.BASE_ARRIVAL * C.PEAK_RATIO + 1e-9)
+        return np.array(sfc_oh + [lam_norm,
+                                  math.sin(hour / 24.0 * 2 * math.pi),
+                                  math.cos(hour / 24.0 * 2 * math.pi)],
+                        dtype=np.float32)
+
     # ----- 结果统计 -----
     def report(self):
         if self.accepted == 0:
             return {"accept_rate": 0.0, "avg_delay": float("nan"),
-                    "util": float("nan"), "sla_rate": float("nan")}
+                    "util": float("nan"), "sla_rate": float("nan"),
+                    "avg_power": float("nan")}
         accept_rate = self.accepted / max(1, self.total_req)
         avg_delay = float(np.mean(self.delays))
         hist = self.util_history[C.T_WARMUP:]
         util = float(np.mean(hist)) if hist else 0.0
+        ehist = self.energy_history[C.T_WARMUP:]
+        avg_power = float(np.mean(ehist)) if ehist else 0.0
         sla_rate = self.sla_viol / max(1, self.accepted)
         return {"accept_rate": accept_rate, "avg_delay": avg_delay,
                 "util": util, "sla_rate": sla_rate,
+                "avg_power": avg_power,
                 "scale_ops": self.scale_ops, "migrate_ops": self.migrate_ops,
                 "total": self.total_req, "accepted": self.accepted}
